@@ -1,5 +1,7 @@
 package com.example.autocam
 
+import android.content.ContentValues
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
@@ -7,93 +9,117 @@ import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
 import android.graphics.Matrix
 import android.graphics.Paint
-import androidx.camera.core.ImageProxy
+import android.net.Uri
+import android.os.Build
+import android.provider.MediaStore
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Locale
+
+data class ShotResult(val uri: Uri, val thumb: Bitmap)
 
 object ImageProcessor {
 
-    // Decode a captured JPEG into a Bitmap, rotated upright.
-    // inSampleSize = 2 halves the resolution to keep memory safe on phones like the Redmi 14C.
-    fun decode(image: ImageProxy): Bitmap? {
-        val buffer = image.planes[0].buffer
-        val bytes = ByteArray(buffer.remaining())
-        buffer.get(bytes)
+    // Runs in the background: merge the burst, apply the look, save to the gallery
+    fun processShot(context: Context, frames: List<File>, rotation: Int): ShotResult {
+        val merged = averageFrames(frames, rotation)
+        val finished = enhance(merged)
+        merged.recycle()
 
-        val options = BitmapFactory.Options().apply { inSampleSize = 2 }
-        val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options) ?: return null
+        val uri = saveJpeg(context, finished)
+        val thumb = Bitmap.createScaledBitmap(finished, 240, 320, true)
+        finished.recycle()
 
-        val rotation = image.imageInfo.rotationDegrees
+        return ShotResult(uri, thumb)
+    }
+
+    // Running average: frame i is blended in with weight 1/(i+1),
+    // so the final result is the plain average of all frames.
+    // This uses little memory because frames are drawn one at a time.
+    private fun averageFrames(files: List<File>, rotation: Int): Bitmap {
+        val first = decodeUpright(files[0], rotation)
+        val acc = Bitmap.createBitmap(first.width, first.height, Bitmap.Config.ARGB_8888)
+        Canvas(acc).drawBitmap(first, 0f, 0f, null)
+        first.recycle()
+
+        val paint = Paint()
+        val canvas = Canvas(acc)
+        for (i in 1 until files.size) {
+            val frame = decodeUpright(files[i], rotation)
+            paint.alpha = 255 / (i + 1)
+            canvas.drawBitmap(frame, 0f, 0f, paint)
+            frame.recycle()
+        }
+        return acc
+    }
+
+    private fun decodeUpright(file: File, rotation: Int): Bitmap {
+        val bitmap = BitmapFactory.decodeFile(file.absolutePath)
+            ?: throw IllegalStateException("Could not read frame")
         if (rotation == 0) return bitmap
 
         val matrix = Matrix().apply { postRotate(rotation.toFloat()) }
-        return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+        val rotated = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+        bitmap.recycle()
+        return rotated
     }
 
-    // Average several frames to reduce grain and sensor noise.
-    fun average(frames: List<Bitmap>): Bitmap {
-        val first = frames.first()
-        val width = first.width
-        val height = first.height
-        val same = frames.filter { it.width == width && it.height == height }
-        val count = same.size
+    // A natural, iPhone-leaning finish:
+    // - no extra saturation (Android phones often add too much)
+    // - gentle contrast with a slight lift in the shadows
+    // - very slight warmth so skin and whites look natural
+    private fun enhance(source: Bitmap): Bitmap {
+        val contrast = 1.05f
+        val shadowLift = 6f
+        val offset = (1f - contrast) * 128f + shadowLift
 
-        val sumR = IntArray(width * height)
-        val sumG = IntArray(width * height)
-        val sumB = IntArray(width * height)
-        val pixels = IntArray(width * height)
+        val contrastMatrix = ColorMatrix(
+            floatArrayOf(
+                contrast, 0f, 0f, 0f, offset,
+                0f, contrast, 0f, 0f, offset,
+                0f, 0f, contrast, 0f, offset,
+                0f, 0f, 0f, 1f, 0f
+            )
+        )
 
-        for (frame in same) {
-            frame.getPixels(pixels, 0, width, 0, 0, width, height)
-            for (i in pixels.indices) {
-                val p = pixels[i]
-                sumR[i] += (p shr 16) and 0xFF
-                sumG[i] += (p shr 8) and 0xFF
-                sumB[i] += p and 0xFF
+        val warmthMatrix = ColorMatrix(
+            floatArrayOf(
+                1.02f, 0f, 0f, 0f, 0f,
+                0f, 1f, 0f, 0f, 0f,
+                0f, 0f, 0.98f, 0f, 0f,
+                0f, 0f, 0f, 1f, 0f
+            )
+        )
+
+        val combined = ColorMatrix()
+        combined.postConcat(contrastMatrix)
+        combined.postConcat(warmthMatrix)
+
+        val result = Bitmap.createBitmap(source.width, source.height, Bitmap.Config.ARGB_8888)
+        val paint = Paint().apply { colorFilter = ColorMatrixColorFilter(combined) }
+        Canvas(result).drawBitmap(source, 0f, 0f, paint)
+        return result
+    }
+
+    private fun saveJpeg(context: Context, bitmap: Bitmap): Uri {
+        val name = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US)
+            .format(System.currentTimeMillis())
+
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, "AutoCam_$name.jpg")
+            put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
+            if (Build.VERSION.SDK_INT > Build.VERSION_CODES.P) {
+                put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/AutoCam")
             }
         }
 
-        val out = IntArray(width * height)
-        for (i in out.indices) {
-            out[i] = (0xFF shl 24) or
-                ((sumR[i] / count) shl 16) or
-                ((sumG[i] / count) shl 8) or
-                (sumB[i] / count)
+        val resolver = context.contentResolver
+        val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+            ?: throw IllegalStateException("Could not create file")
+
+        resolver.openOutputStream(uri)?.use { stream ->
+            bitmap.compress(Bitmap.CompressFormat.JPEG, 95, stream)
         }
-        return Bitmap.createBitmap(out, width, height, Bitmap.Config.ARGB_8888)
-    }
-
-    // A gentle, natural-looking finish: slight contrast, a little more color,
-    // and a touch of warmth so skin looks less cold.
-    fun enhance(source: Bitmap): Bitmap {
-        val result = Bitmap.createBitmap(source.width, source.height, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(result)
-
-        val color = ColorMatrix().apply { setSaturation(1.06f) }
-
-        val contrastValue = 1.08f
-        val offset = (1f - contrastValue) * 128f
-        val contrast = ColorMatrix(
-            floatArrayOf(
-                contrastValue, 0f, 0f, 0f, offset,
-                0f, contrastValue, 0f, 0f, offset,
-                0f, 0f, contrastValue, 0f, offset,
-                0f, 0f, 0f, 1f, 0f
-            )
-        )
-
-        val warmth = ColorMatrix(
-            floatArrayOf(
-                1.03f, 0f, 0f, 0f, 0f,
-                0f, 1f, 0f, 0f, 0f,
-                0f, 0f, 0.97f, 0f, 0f,
-                0f, 0f, 0f, 1f, 0f
-            )
-        )
-
-        color.postConcat(contrast)
-        color.postConcat(warmth)
-
-        val paint = Paint().apply { colorFilter = ColorMatrixColorFilter(color) }
-        canvas.drawBitmap(source, 0f, 0f, paint)
-        return result
+        return uri
     }
 }
