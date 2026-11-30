@@ -7,12 +7,15 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.MediaStore
 import android.util.Log
+import android.view.MotionEvent
 import android.view.Surface
 import android.widget.Button
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.Preview
@@ -23,10 +26,13 @@ import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import kotlin.math.roundToInt
 
 class MainActivity : AppCompatActivity() {
 
     private var imageCapture: ImageCapture? = null
+    private var camera: Camera? = null
+    private lateinit var previewView: PreviewView
     private lateinit var cameraExecutor: ExecutorService
 
     private val requiredPermissions = arrayOf(Manifest.permission.CAMERA)
@@ -44,10 +50,20 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
+        previewView = findViewById(R.id.previewView)
         cameraExecutor = Executors.newSingleThreadExecutor()
 
         findViewById<Button>(R.id.shutterButton).setOnClickListener {
             takePhoto()
+        }
+
+        // Tap anywhere on the preview to focus and measure brightness there
+        previewView.setOnTouchListener { view, event ->
+            if (event.action == MotionEvent.ACTION_UP) {
+                view.performClick()
+                meterAt(event.x, event.y)
+            }
+            true
         }
 
         if (allPermissionsGranted()) {
@@ -63,7 +79,6 @@ class MainActivity : AppCompatActivity() {
 
     private fun startCamera() {
         val cameraProviderFuture = ProcessCameraProvider.getInstance(this)
-        val previewView = findViewById<PreviewView>(R.id.previewView)
 
         cameraProviderFuture.addListener({
             val cameraProvider = cameraProviderFuture.get()
@@ -82,14 +97,41 @@ class MainActivity : AppCompatActivity() {
 
             try {
                 cameraProvider.unbindAll()
-                cameraProvider.bindToLifecycle(
+                camera = cameraProvider.bindToLifecycle(
                     this, CameraSelector.DEFAULT_BACK_CAMERA, preview, imageCapture
                 )
+                applyExposureBoost()
             } catch (exc: Exception) {
                 Log.e(TAG, "Camera binding failed", exc)
             }
 
         }, ContextCompat.getMainExecutor(this))
+    }
+
+    // Brighten the image slightly, so dim scenes look closer to how an iPhone shows them
+    private fun applyExposureBoost() {
+        val cam = camera ?: return
+        val state = cam.cameraInfo.exposureState
+        if (!state.isExposureCompensationSupported) return
+
+        val stepEv = state.exposureCompensationStep.floatValue()
+        val range = state.exposureCompensationRange
+        val index = (EXPOSURE_BOOST_EV / stepEv).roundToInt()
+            .coerceIn(range.lower, range.upper)
+
+        cam.cameraControl.setExposureCompensationIndex(index)
+    }
+
+    // Focus and set brightness at the tapped point
+    private fun meterAt(x: Float, y: Float) {
+        val cam = camera ?: return
+        val point = previewView.meteringPointFactory.createPoint(x, y)
+        val action = FocusMeteringAction.Builder(
+            point,
+            FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE
+        ).build()
+
+        cam.cameraControl.startFocusAndMetering(action)
     }
 
     private fun takePhoto() {
@@ -139,5 +181,6 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         private const val TAG = "AutoCam"
+        private const val EXPOSURE_BOOST_EV = 0.7f
     }
 }
