@@ -1,16 +1,21 @@
 package com.example.autocam
 
 import android.Manifest
-import android.content.ContentValues
+import android.content.Intent
 import android.content.pm.PackageManager
-import android.graphics.Bitmap
-import android.os.Build
+import android.net.Uri
 import android.os.Bundle
-import android.provider.MediaStore
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
+import android.view.Gravity
 import android.view.MotionEvent
 import android.view.Surface
+import android.view.View
 import android.widget.Button
+import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.ProgressBar
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
@@ -29,18 +34,37 @@ import androidx.core.content.ContextCompat
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.face.FaceDetection
 import com.google.mlkit.vision.face.FaceDetectorOptions
-import java.text.SimpleDateFormat
-import java.util.Locale
+import java.io.File
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.roundToInt
 
 class MainActivity : AppCompatActivity() {
 
+    private lateinit var previewContainer: View
+    private lateinit var previewBox: FrameLayout
+    private lateinit var previewView: PreviewView
+    private lateinit var gridOverlay: View
+    private lateinit var flashButton: Button
+    private lateinit var gridButton: Button
+    private lateinit var flipButton: Button
+    private lateinit var shutterButton: Button
+    private lateinit var thumbView: ImageView
+    private lateinit var thumbSpinner: ProgressBar
+
     private var imageCapture: ImageCapture? = null
     private var camera: Camera? = null
-    private lateinit var previewView: PreviewView
+    private var lensFacing = CameraSelector.LENS_FACING_BACK
+    private var flashOn = false
+    private var lastSavedUri: Uri? = null
+
+    // cameraExecutor: captures and face analysis
+    // processExecutor: background merge and save, one shot at a time
     private lateinit var cameraExecutor: ExecutorService
+    private lateinit var processExecutor: ExecutorService
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val pendingShots = AtomicInteger(0)
 
     private val faceDetector by lazy {
         FaceDetection.getClient(
@@ -69,12 +93,47 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
+        previewContainer = findViewById(R.id.previewContainer)
+        previewBox = findViewById(R.id.previewBox)
         previewView = findViewById(R.id.previewView)
-        cameraExecutor = Executors.newSingleThreadExecutor()
+        gridOverlay = findViewById(R.id.gridOverlay)
+        flashButton = findViewById(R.id.flashButton)
+        gridButton = findViewById(R.id.gridButton)
+        flipButton = findViewById(R.id.flipButton)
+        shutterButton = findViewById(R.id.shutterButton)
+        thumbView = findViewById(R.id.thumbView)
+        thumbSpinner = findViewById(R.id.thumbSpinner)
 
-        findViewById<Button>(R.id.shutterButton).setOnClickListener {
-            onShutterPressed()
+        cameraExecutor = Executors.newSingleThreadExecutor()
+        processExecutor = Executors.newSingleThreadExecutor()
+
+        // Once the layout is measured, make the preview a 4:3 box (portrait: 3 wide, 4 tall)
+        previewContainer.post { sizePreviewBox() }
+
+        shutterButton.setOnClickListener { onShutterPressed() }
+
+        flipButton.setOnClickListener {
+            lensFacing = if (lensFacing == CameraSelector.LENS_FACING_BACK) {
+                CameraSelector.LENS_FACING_FRONT
+            } else {
+                CameraSelector.LENS_FACING_BACK
+            }
+            startCamera()
         }
+
+        flashButton.setOnClickListener {
+            flashOn = !flashOn
+            updateFlashButton()
+            imageCapture?.flashMode = currentFlashMode()
+        }
+
+        gridButton.setOnClickListener {
+            val showing = gridOverlay.visibility == View.VISIBLE
+            gridOverlay.visibility = if (showing) View.GONE else View.VISIBLE
+            gridButton.text = if (showing) "Grid Off" else "Grid On"
+        }
+
+        thumbView.setOnClickListener { openLastShot() }
 
         // Tap anywhere on the preview to focus and measure brightness there
         previewView.setOnTouchListener { view, event ->
@@ -85,6 +144,8 @@ class MainActivity : AppCompatActivity() {
             true
         }
 
+        updateFlashButton()
+
         if (allPermissionsGranted()) {
             startCamera()
         } else {
@@ -94,6 +155,11 @@ class MainActivity : AppCompatActivity() {
 
     private fun allPermissionsGranted() = requiredPermissions.all {
         ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun sizePreviewBox() {
+        val width = previewContainer.width
+        previewBox.layoutParams = FrameLayout.LayoutParams(width, width * 4 / 3, Gravity.CENTER)
     }
 
     private fun startCamera() {
@@ -111,6 +177,7 @@ class MainActivity : AppCompatActivity() {
             imageCapture = ImageCapture.Builder()
                 .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
                 .setTargetRotation(rotation)
+                .setFlashMode(currentFlashMode())
                 .build()
 
             val imageAnalysis = ImageAnalysis.Builder()
@@ -118,17 +185,33 @@ class MainActivity : AppCompatActivity() {
                 .build()
                 .also { it.setAnalyzer(cameraExecutor) { frame -> detectFace(frame) } }
 
+            val selector = CameraSelector.Builder().requireLensFacing(lensFacing).build()
+
             try {
                 cameraProvider.unbindAll()
                 camera = cameraProvider.bindToLifecycle(
-                    this, CameraSelector.DEFAULT_BACK_CAMERA, preview, imageCapture, imageAnalysis
+                    this, selector, preview, imageCapture, imageAnalysis
                 )
                 applyExposureBoost()
+                // Flash only works on the back camera
+                flashButton.isEnabled = lensFacing == CameraSelector.LENS_FACING_BACK
             } catch (exc: Exception) {
                 Log.e(TAG, "Camera binding failed", exc)
             }
 
         }, ContextCompat.getMainExecutor(this))
+    }
+
+    private fun currentFlashMode(): Int {
+        return if (flashOn && lensFacing == CameraSelector.LENS_FACING_BACK) {
+            ImageCapture.FLASH_MODE_ON
+        } else {
+            ImageCapture.FLASH_MODE_OFF
+        }
+    }
+
+    private fun updateFlashButton() {
+        flashButton.text = if (flashOn) "Flash On" else "Flash Off"
     }
 
     // Find the largest face in the live preview and remember where its center is
@@ -189,7 +272,7 @@ class MainActivity : AppCompatActivity() {
         if (isShooting) return
         isShooting = true
 
-        // If a face is visible, meter on it first, then give the camera a moment to settle
+        // Meter on the face first if one is visible, then give the camera a moment to settle
         val face = faceCenter
         val delay = if (face != null) {
             meterAtView(face.first * previewView.width, face.second * previewView.height)
@@ -198,12 +281,24 @@ class MainActivity : AppCompatActivity() {
             0L
         }
 
-        previewView.postDelayed({ captureBurst(capture, BURST_COUNT, mutableListOf()) }, delay)
+        val shotDir = File(cacheDir, "shots/${System.currentTimeMillis()}").apply { mkdirs() }
+
+        previewView.postDelayed({
+            captureBurst(capture, shotDir, 0, mutableListOf(), 0)
+        }, delay)
     }
 
-    private fun captureBurst(capture: ImageCapture, remaining: Int, frames: MutableList<Bitmap>) {
-        if (remaining == 0) {
-            finishShot(frames)
+    // Capture the burst frames as fast as the camera allows, saving each one to a temp file.
+    // The shutter becomes ready again as soon as the last frame is saved.
+    private fun captureBurst(
+        capture: ImageCapture,
+        shotDir: File,
+        index: Int,
+        files: MutableList<File>,
+        rotation: Int
+    ) {
+        if (index == BURST_COUNT) {
+            finishBurst(shotDir, files, rotation)
             return
         }
 
@@ -211,58 +306,76 @@ class MainActivity : AppCompatActivity() {
             cameraExecutor,
             object : ImageCapture.OnImageCapturedCallback() {
                 override fun onCaptureSuccess(image: ImageProxy) {
-                    val bitmap = ImageProcessor.decode(image)
+                    val frameRotation = image.imageInfo.rotationDegrees
+                    val buffer = image.planes[0].buffer
+                    val bytes = ByteArray(buffer.remaining()).also { buffer.get(it) }
                     image.close()
-                    if (bitmap != null) frames.add(bitmap)
-                    captureBurst(capture, remaining - 1, frames)
+
+                    val file = File(shotDir, "frame_$index.jpg")
+                    file.writeBytes(bytes)
+                    files.add(file)
+
+                    captureBurst(capture, shotDir, index + 1, files, frameRotation)
                 }
 
                 override fun onError(exc: ImageCaptureException) {
                     Log.e(TAG, "Burst frame failed", exc)
-                    captureBurst(capture, remaining - 1, frames)
+                    captureBurst(capture, shotDir, index + 1, files, rotation)
                 }
             }
         )
     }
 
-    private fun finishShot(frames: List<Bitmap>) {
-        if (frames.isEmpty()) {
+    private fun finishBurst(shotDir: File, files: List<File>, rotation: Int) {
+        if (files.isEmpty()) {
             showToast("Capture failed")
+            shotDir.deleteRecursively()
             isShooting = false
             return
         }
 
-        try {
-            val merged = ImageProcessor.average(frames)
-            val finished = ImageProcessor.enhance(merged)
-            saveBitmap(finished)
-            showToast("Saved")
-        } catch (exc: Exception) {
-            Log.e(TAG, "Processing failed", exc)
-            showToast("Processing failed")
-        } finally {
-            isShooting = false
+        // Hand the frames off to the background and free the shutter right away
+        pendingShots.incrementAndGet()
+        updateSpinner()
+        isShooting = false
+
+        processExecutor.execute {
+            try {
+                val result = ImageProcessor.processShot(this, files, rotation)
+                mainHandler.post {
+                    lastSavedUri = result.uri
+                    thumbView.setImageBitmap(result.thumb)
+                    Toast.makeText(this, "Saved", Toast.LENGTH_SHORT).show()
+                }
+            } catch (exc: Exception) {
+                Log.e(TAG, "Processing failed", exc)
+                showToast("Processing failed")
+            } finally {
+                shotDir.deleteRecursively()
+                pendingShots.decrementAndGet()
+                updateSpinner()
+            }
         }
     }
 
-    private fun saveBitmap(bitmap: Bitmap) {
-        val name = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US)
-            .format(System.currentTimeMillis())
-
-        val values = ContentValues().apply {
-            put(MediaStore.MediaColumns.DISPLAY_NAME, "AutoCam_$name.jpg")
-            put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
-            if (Build.VERSION.SDK_INT > Build.VERSION_CODES.P) {
-                put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/AutoCam")
-            }
+    private fun updateSpinner() {
+        mainHandler.post {
+            thumbSpinner.visibility = if (pendingShots.get() > 0) View.VISIBLE else View.GONE
         }
+    }
 
-        val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-            ?: throw IllegalStateException("Could not create file")
-
-        contentResolver.openOutputStream(uri)?.use { stream ->
-            bitmap.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, stream)
+    // Open the latest shot in the phone's gallery app
+    private fun openLastShot() {
+        val uri = lastSavedUri
+        if (uri == null) {
+            showToast("No photos yet")
+            return
         }
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, "image/*")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        startActivity(intent)
     }
 
     private fun showToast(message: String) {
@@ -274,6 +387,7 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         super.onDestroy()
         cameraExecutor.shutdown()
+        processExecutor.shutdown()
         faceDetector.close()
     }
 
@@ -282,6 +396,5 @@ class MainActivity : AppCompatActivity() {
         private const val EXPOSURE_BOOST_EV = 0.7f
         private const val BURST_COUNT = 3
         private const val METERING_SETTLE_MS = 400L
-        private const val JPEG_QUALITY = 95
     }
 }
