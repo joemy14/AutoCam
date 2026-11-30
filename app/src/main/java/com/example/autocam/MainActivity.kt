@@ -7,6 +7,7 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.MediaStore
 import android.util.Log
+import android.view.Surface
 import android.widget.Button
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -62,18 +63,21 @@ class MainActivity : AppCompatActivity() {
 
     private fun startCamera() {
         val cameraProviderFuture = ProcessCameraProvider.getInstance(this)
+        val previewView = findViewById<PreviewView>(R.id.previewView)
 
         cameraProviderFuture.addListener({
             val cameraProvider = cameraProviderFuture.get()
 
             val preview = Preview.Builder().build().also {
-                it.setSurfaceProvider(
-                    findViewById<PreviewView>(R.id.previewView).surfaceProvider
-                )
+                it.setSurfaceProvider(previewView.surfaceProvider)
             }
+
+            // Tell the camera which way the phone is held so saved photos are upright
+            val rotation = previewView.display?.rotation ?: Surface.ROTATION_0
 
             imageCapture = ImageCapture.Builder()
                 .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+                .setTargetRotation(rotation)
                 .build()
 
             try {
