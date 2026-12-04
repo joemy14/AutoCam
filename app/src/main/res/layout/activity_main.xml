@@ -5,7 +5,7 @@
     android:background="#000000"
     android:orientation="vertical">
 
-    <!-- Top bar: flash and grid -->
+    <!-- Top bar: flash, zoom, grid -->
     <FrameLayout
         android:layout_width="match_parent"
         android:layout_height="72dp"
@@ -21,6 +21,16 @@
             android:text="Flash Off"
             android:textAllCaps="false"
             android:textColor="#FFFFFF" />
+
+        <Button
+            android:id="@+id/zoomButton"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="center"
+            android:background="@null"
+            android:text="1x"
+            android:textAllCaps="false"
+            android:textColor="#FFD54F" />
 
         <Button
             android:id="@+id/gridButton"
@@ -60,6 +70,16 @@
                 android:visibility="gone" />
         </FrameLayout>
     </FrameLayout>
+
+    <!-- Exposure slider, just above the shutter -->
+    <SeekBar
+        android:id="@+id/exposureSlider"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginStart="32dp"
+        android:layout_marginEnd="32dp"
+        android:layout_marginBottom="8dp"
+        android:visibility="gone" />
 
     <!-- Bottom bar: gallery thumbnail, shutter, flip -->
     <FrameLayout
