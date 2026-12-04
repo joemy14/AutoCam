@@ -23,7 +23,6 @@ data class ShotResult(val uri: Uri, val thumb: Bitmap)
 
 object ImageProcessor {
 
-    private const val HEIC_QUALITY = 90
     private const val JPEG_QUALITY = 95
 
     // How strongly the two non-sharpest frames are blended in (0 to 255).
@@ -238,15 +237,8 @@ object ImageProcessor {
 
     private data class Encoded(val bytes: ByteArray, val mime: String, val extension: String)
 
-    // HEIC when the phone can encode it (Android 11 and newer), otherwise JPEG
+    // JPEG for now. HEIC needs a container library, so it's planned for a later update.
     private fun encode(bitmap: Bitmap): Encoded {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val out = ByteArrayOutputStream()
-            val ok = bitmap.compress(Bitmap.CompressFormat.HEIF, HEIC_QUALITY, out)
-            if (ok && out.size() > 0) {
-                return Encoded(out.toByteArray(), "image/heic", "heic")
-            }
-        }
         val out = ByteArrayOutputStream()
         bitmap.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, out)
         return Encoded(out.toByteArray(), "image/jpeg", "jpg")
