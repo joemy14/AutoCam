@@ -10,12 +10,14 @@ import android.os.Looper
 import android.util.Log
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import android.view.Surface
 import android.view.View
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.ProgressBar
+import android.widget.SeekBar
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
@@ -35,9 +37,11 @@ import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.face.FaceDetection
 import com.google.mlkit.vision.face.FaceDetectorOptions
 import java.io.File
+import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.max
 import kotlin.math.roundToInt
 
 class MainActivity : AppCompatActivity() {
@@ -47,24 +51,30 @@ class MainActivity : AppCompatActivity() {
     private lateinit var previewView: PreviewView
     private lateinit var gridOverlay: View
     private lateinit var flashButton: Button
+    private lateinit var zoomButton: Button
     private lateinit var gridButton: Button
     private lateinit var flipButton: Button
     private lateinit var shutterButton: Button
     private lateinit var thumbView: ImageView
     private lateinit var thumbSpinner: ProgressBar
+    private lateinit var exposureSlider: SeekBar
 
     private var imageCapture: ImageCapture? = null
     private var camera: Camera? = null
     private var lensFacing = CameraSelector.LENS_FACING_BACK
-    private var flashOn = false
+    private var zoomRatio = 1f
     private var lastSavedUri: Uri? = null
 
-    // cameraExecutor: captures and face analysis
-    // processExecutor: background merge and save, one shot at a time
+    // Flash modes: 0 = Off, 1 = On (light during the shot only), 2 = Always On (continuous light)
+    private var flashIndex = 0
+    private val flashLabels = arrayOf("Flash Off", "Flash On", "Always On")
+
     private lateinit var cameraExecutor: ExecutorService
     private lateinit var processExecutor: ExecutorService
     private val mainHandler = Handler(Looper.getMainLooper())
     private val pendingShots = AtomicInteger(0)
+
+    private lateinit var scaleDetector: ScaleGestureDetector
 
     private val faceDetector by lazy {
         FaceDetection.getClient(
@@ -77,6 +87,7 @@ class MainActivity : AppCompatActivity() {
     // Center of the largest face, as fractions of the frame (0.0 to 1.0)
     @Volatile private var faceCenter: Pair<Float, Float>? = null
     @Volatile private var isShooting = false
+    @Volatile private var shotIsFront = false
 
     private val requiredPermissions = arrayOf(Manifest.permission.CAMERA)
 
@@ -98,16 +109,18 @@ class MainActivity : AppCompatActivity() {
         previewView = findViewById(R.id.previewView)
         gridOverlay = findViewById(R.id.gridOverlay)
         flashButton = findViewById(R.id.flashButton)
+        zoomButton = findViewById(R.id.zoomButton)
         gridButton = findViewById(R.id.gridButton)
         flipButton = findViewById(R.id.flipButton)
         shutterButton = findViewById(R.id.shutterButton)
         thumbView = findViewById(R.id.thumbView)
         thumbSpinner = findViewById(R.id.thumbSpinner)
+        exposureSlider = findViewById(R.id.exposureSlider)
 
         cameraExecutor = Executors.newSingleThreadExecutor()
         processExecutor = Executors.newSingleThreadExecutor()
 
-        // Once the layout is measured, make the preview a 4:3 box (portrait: 3 wide, 4 tall)
+        // Make the preview a 4:3 box (portrait: 3 wide, 4 tall)
         previewContainer.post { sizePreviewBox() }
 
         shutterButton.setOnClickListener { onShutterPressed() }
@@ -118,13 +131,18 @@ class MainActivity : AppCompatActivity() {
             } else {
                 CameraSelector.LENS_FACING_BACK
             }
+            zoomRatio = 1f
             startCamera()
         }
 
         flashButton.setOnClickListener {
-            flashOn = !flashOn
+            flashIndex = (flashIndex + 1) % flashLabels.size
             updateFlashButton()
-            imageCapture?.flashMode = currentFlashMode()
+            applyFlash()
+        }
+
+        zoomButton.setOnClickListener {
+            setZoom(if (zoomRatio < 1.5f) 2f else 1f)
         }
 
         gridButton.setOnClickListener {
@@ -135,9 +153,33 @@ class MainActivity : AppCompatActivity() {
 
         thumbView.setOnClickListener { openLastShot() }
 
-        // Tap anywhere on the preview to focus and measure brightness there
+        exposureSlider.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                if (!fromUser) return
+                val cam = camera ?: return
+                val range = cam.cameraInfo.exposureState.exposureCompensationRange
+                cam.cameraControl.setExposureCompensationIndex(progress + range.lower)
+            }
+
+            override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+            override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+        })
+
+        // Pinch to zoom
+        scaleDetector = ScaleGestureDetector(
+            this,
+            object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                override fun onScale(detector: ScaleGestureDetector): Boolean {
+                    setZoom(zoomRatio * detector.scaleFactor)
+                    return true
+                }
+            }
+        )
+
+        // Pinch to zoom, tap to focus and measure brightness
         previewView.setOnTouchListener { view, event ->
-            if (event.action == MotionEvent.ACTION_UP) {
+            scaleDetector.onTouchEvent(event)
+            if (event.action == MotionEvent.ACTION_UP && !scaleDetector.isInProgress) {
                 view.performClick()
                 meterAtView(event.x, event.y)
             }
@@ -145,6 +187,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         updateFlashButton()
+        updateZoomLabel()
 
         if (allPermissionsGranted()) {
             startCamera()
@@ -177,7 +220,6 @@ class MainActivity : AppCompatActivity() {
             imageCapture = ImageCapture.Builder()
                 .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
                 .setTargetRotation(rotation)
-                .setFlashMode(currentFlashMode())
                 .build()
 
             val imageAnalysis = ImageAnalysis.Builder()
@@ -192,8 +234,11 @@ class MainActivity : AppCompatActivity() {
                 camera = cameraProvider.bindToLifecycle(
                     this, selector, preview, imageCapture, imageAnalysis
                 )
-                applyExposureBoost()
-                // Flash only works on the back camera
+                val boostIndex = applyExposureBoost()
+                setupExposureSlider(boostIndex)
+                setZoom(zoomRatio)
+                applyFlash()
+                // Flash and torch only work on the back camera
                 flashButton.isEnabled = lensFacing == CameraSelector.LENS_FACING_BACK
             } catch (exc: Exception) {
                 Log.e(TAG, "Camera binding failed", exc)
@@ -202,16 +247,30 @@ class MainActivity : AppCompatActivity() {
         }, ContextCompat.getMainExecutor(this))
     }
 
-    private fun currentFlashMode(): Int {
-        return if (flashOn && lensFacing == CameraSelector.LENS_FACING_BACK) {
-            ImageCapture.FLASH_MODE_ON
-        } else {
-            ImageCapture.FLASH_MODE_OFF
-        }
+    // Always On keeps the light on. On uses the light only during a shot (see onShutterPressed).
+    private fun applyFlash() {
+        val isBack = lensFacing == CameraSelector.LENS_FACING_BACK
+        camera?.cameraControl?.enableTorch(isBack && flashIndex == 2)
     }
 
     private fun updateFlashButton() {
-        flashButton.text = if (flashOn) "Flash On" else "Flash Off"
+        flashButton.text = flashLabels[flashIndex]
+    }
+
+    private fun setZoom(ratio: Float) {
+        val cam = camera ?: return
+        val zoomState = cam.cameraInfo.zoomState.value ?: return
+        zoomRatio = ratio.coerceIn(zoomState.minZoomRatio, zoomState.maxZoomRatio)
+        cam.cameraControl.setZoomRatio(zoomRatio)
+        updateZoomLabel()
+    }
+
+    private fun updateZoomLabel() {
+        zoomButton.text = if (zoomRatio % 1f == 0f) {
+            "${zoomRatio.toInt()}x"
+        } else {
+            String.format(Locale.US, "%.1fx", zoomRatio)
+        }
     }
 
     // Find the largest face in the live preview and remember where its center is
@@ -242,11 +301,12 @@ class MainActivity : AppCompatActivity() {
             .addOnCompleteListener { imageProxy.close() }
     }
 
-    // Brighten the image slightly, so dim scenes look closer to how an iPhone shows them
-    private fun applyExposureBoost() {
-        val cam = camera ?: return
+    // Brighten the image slightly, so dim scenes look closer to how an iPhone shows them.
+    // Returns the exposure index used, or null if the camera doesn't support it.
+    private fun applyExposureBoost(): Int? {
+        val cam = camera ?: return null
         val state = cam.cameraInfo.exposureState
-        if (!state.isExposureCompensationSupported) return
+        if (!state.isExposureCompensationSupported) return null
 
         val stepEv = state.exposureCompensationStep.toFloat()
         val range = state.exposureCompensationRange
@@ -254,6 +314,20 @@ class MainActivity : AppCompatActivity() {
             .coerceIn(range.lower, range.upper)
 
         cam.cameraControl.setExposureCompensationIndex(index)
+        return index
+    }
+
+    // Show the slider only when the camera supports exposure control, and start at the boost level
+    private fun setupExposureSlider(boostIndex: Int?) {
+        val cam = camera
+        if (boostIndex == null || cam == null) {
+            exposureSlider.visibility = View.GONE
+            return
+        }
+        val range = cam.cameraInfo.exposureState.exposureCompensationRange
+        exposureSlider.max = range.upper - range.lower
+        exposureSlider.progress = boostIndex - range.lower
+        exposureSlider.visibility = View.VISIBLE
     }
 
     // Focus and set brightness at a point on the screen (in view pixels)
@@ -271,15 +345,23 @@ class MainActivity : AppCompatActivity() {
         val capture = imageCapture ?: return
         if (isShooting) return
         isShooting = true
+        shotIsFront = lensFacing == CameraSelector.LENS_FACING_FRONT
 
         // Meter on the face first if one is visible, then give the camera a moment to settle
         val face = faceCenter
-        val delay = if (face != null) {
+        val faceDelay = if (face != null) {
             meterAtView(face.first * previewView.width, face.second * previewView.height)
             METERING_SETTLE_MS
         } else {
             0L
         }
+
+        // Flash On: light the scene for the burst only, and wait briefly for it to warm up
+        val lightPulse = lensFacing == CameraSelector.LENS_FACING_BACK && flashIndex == 1
+        if (lightPulse) {
+            camera?.cameraControl?.enableTorch(true)
+        }
+        val delay = if (lightPulse) max(faceDelay, TORCH_WARMUP_MS) else faceDelay
 
         val shotDir = File(cacheDir, "shots/${System.currentTimeMillis()}").apply { mkdirs() }
 
@@ -288,8 +370,7 @@ class MainActivity : AppCompatActivity() {
         }, delay)
     }
 
-    // Capture the burst frames as fast as the camera allows, saving each one to a temp file.
-    // The shutter becomes ready again as soon as the last frame is saved.
+    // Capture the burst frames as fast as the camera allows, saving each one to a temp file
     private fun captureBurst(
         capture: ImageCapture,
         shotDir: File,
@@ -327,6 +408,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun finishBurst(shotDir: File, files: List<File>, rotation: Int) {
+        // Turn the light off again if it was only pulsed for this shot
+        if (lensFacing == CameraSelector.LENS_FACING_BACK && flashIndex == 1) {
+            camera?.cameraControl?.enableTorch(false)
+        }
+
         if (files.isEmpty()) {
             showToast("Capture failed")
             shotDir.deleteRecursively()
@@ -334,14 +420,15 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        // Hand the frames off to the background and free the shutter right away
+        // Hand the frames to the background and free the shutter right away
         pendingShots.incrementAndGet()
         updateSpinner()
         isShooting = false
 
+        val mirror = shotIsFront
         processExecutor.execute {
             try {
-                val result = ImageProcessor.processShot(this, files, rotation)
+                val result = ImageProcessor.processShot(this, files, rotation, mirror)
                 mainHandler.post {
                     lastSavedUri = result.uri
                     thumbView.setImageBitmap(result.thumb)
@@ -364,17 +451,15 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // Open the latest shot in the phone's gallery app
+    // Open the latest shot inside AutoCam
     private fun openLastShot() {
         val uri = lastSavedUri
         if (uri == null) {
             showToast("No photos yet")
             return
         }
-        val intent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(uri, "image/*")
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
+        val intent = Intent(this, PhotoViewActivity::class.java)
+            .putExtra(PhotoViewActivity.EXTRA_URI, uri.toString())
         startActivity(intent)
     }
 
@@ -396,5 +481,6 @@ class MainActivity : AppCompatActivity() {
         private const val EXPOSURE_BOOST_EV = 0.7f
         private const val BURST_COUNT = 3
         private const val METERING_SETTLE_MS = 400L
+        private const val TORCH_WARMUP_MS = 300L
     }
 }
