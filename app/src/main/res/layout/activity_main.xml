@@ -5,7 +5,7 @@
     android:background="#000000"
     android:orientation="vertical">
 
-    <!-- Top bar: flash, zoom, grid -->
+    <!-- Top bar: flash, zoom, and on the right: dual toggle and grid -->
     <FrameLayout
         android:layout_width="match_parent"
         android:layout_height="72dp"
@@ -32,16 +32,32 @@
             android:textAllCaps="false"
             android:textColor="#FFD54F" />
 
-        <Button
-            android:id="@+id/gridButton"
+        <LinearLayout
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_gravity="end|center_vertical"
             android:layout_marginEnd="12dp"
-            android:background="@null"
-            android:text="Grid Off"
-            android:textAllCaps="false"
-            android:textColor="#FFFFFF" />
+            android:orientation="horizontal">
+
+            <Button
+                android:id="@+id/dualButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginEnd="8dp"
+                android:background="@null"
+                android:text="Dual"
+                android:textAllCaps="false"
+                android:textColor="#FFFFFF" />
+
+            <Button
+                android:id="@+id/gridButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:background="@null"
+                android:text="Grid Off"
+                android:textAllCaps="false"
+                android:textColor="#FFFFFF" />
+        </LinearLayout>
     </FrameLayout>
 
     <!-- Preview area: the 4:3 box is sized in code, black bars fill the rest -->
@@ -58,6 +74,7 @@
             android:layout_height="wrap_content"
             android:layout_gravity="center_vertical">
 
+            <!-- Back camera (big picture) -->
             <androidx.camera.view.PreviewView
                 android:id="@+id/previewView"
                 android:layout_width="match_parent"
@@ -68,6 +85,29 @@
                 android:layout_width="match_parent"
                 android:layout_height="match_parent"
                 android:visibility="gone" />
+
+            <!-- Small window: front camera (live in Dual mode, still image in fallback) -->
+            <FrameLayout
+                android:id="@+id/pipContainer"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:background="@drawable/pip_border"
+                android:clipToOutline="true"
+                android:padding="3dp"
+                android:visibility="gone">
+
+                <androidx.camera.view.PreviewView
+                    android:id="@+id/frontPreviewView"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent" />
+
+                <ImageView
+                    android:id="@+id/pipImage"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:scaleType="centerCrop"
+                    android:visibility="gone" />
+            </FrameLayout>
         </FrameLayout>
     </FrameLayout>
 
