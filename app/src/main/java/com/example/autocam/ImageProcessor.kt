@@ -5,10 +5,11 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
-import android.graphics.ColorMatrix
-import android.graphics.ColorMatrixColorFilter
+import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RectF
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
@@ -18,6 +19,7 @@ import java.text.SimpleDateFormat
 import java.util.Locale
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 data class ShotResult(val uri: Uri, val thumb: Bitmap)
 
@@ -25,20 +27,34 @@ object ImageProcessor {
 
     private const val JPEG_QUALITY = 95
 
-    // How strongly the two non-sharpest frames are blended in (0 to 255).
-    // Kept low so the sharpest frame dominates and ghosting stays small.
+    // How strongly the non-sharpest frames are blended in (0 to 255)
     private const val OTHER_FRAME_ALPHA = 64
 
-    // Runs in the background: pick the sharpest frame, merge lightly, grade, save
-    fun processShot(context: Context, frames: List<File>, rotation: Int, mirror: Boolean): ShotResult {
-        val bestIndex = pickSharpest(frames, rotation)
-        val merged = lightMerge(frames, bestIndex, rotation, mirror)
-        grade(merged)
+    // Size of the front-camera window, as a fraction of the photo width
+    private const val PIP_WIDTH_FRACTION = 0.3f
 
-        val encoded = encode(merged)
+    // Runs in the background: merge the burst, grade, add the front window, save
+    fun processShot(
+        context: Context,
+        backFrames: List<File>,
+        backRotation: Int,
+        backMirror: Boolean,
+        frontFile: File?,
+        frontRotation: Int,
+        pipCorner: Int
+    ): ShotResult {
+        val bestIndex = pickSharpest(backFrames, backRotation)
+        val image = lightMerge(backFrames, bestIndex, backRotation, backMirror)
+        grade(image)
+
+        if (frontFile != null) {
+            addPip(image, frontFile, frontRotation, pipCorner)
+        }
+
+        val encoded = encode(image)
         val uri = save(context, encoded)
-        val thumb = Bitmap.createScaledBitmap(merged, 240, 320, true)
-        merged.recycle()
+        val thumb = Bitmap.createScaledBitmap(image, 240, 320, true)
+        image.recycle()
 
         return ShotResult(uri, thumb)
     }
@@ -128,6 +144,49 @@ object ImageProcessor {
         val out = Bitmap.createBitmap(source, 0, 0, source.width, source.height, matrix, true)
         source.recycle()
         return out
+    }
+
+    // Draws the front camera as a rounded window with a white border.
+    // Corner: 0 = top-left, 1 = top-right, 2 = bottom-left, 3 = bottom-right
+    private fun addPip(base: Bitmap, frontFile: File, rotation: Int, corner: Int) {
+        val options = BitmapFactory.Options().apply { inSampleSize = 2 }
+        val raw = BitmapFactory.decodeFile(frontFile.absolutePath, options) ?: return
+        val front = orient(raw, rotation, mirror = true)
+        val cropped = centerCropPortrait(front)
+
+        val pipW = base.width * PIP_WIDTH_FRACTION
+        val pipH = pipW * 4f / 3f
+        val margin = base.width * 0.04f
+        val border = base.width * 0.012f
+        val radius = base.width * 0.05f
+
+        val left = if ((corner and 1) == 0) margin else base.width - margin - pipW
+        val top = if ((corner and 2) == 0) margin else base.height - margin - pipH
+        val rect = RectF(left, top, left + pipW, top + pipH)
+        val outer = RectF(rect).apply { inset(-border, -border) }
+
+        val canvas = Canvas(base)
+        val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
+        canvas.drawRoundRect(outer, radius + border, radius + border, borderPaint)
+
+        val clip = Path().apply { addRoundRect(rect, radius, radius, Path.Direction.CW) }
+        canvas.save()
+        canvas.clipPath(clip)
+        canvas.drawBitmap(cropped, null, rect, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
+        canvas.restore()
+    }
+
+    // Crop to the same 3:4 portrait ratio as the main photo
+    private fun centerCropPortrait(src: Bitmap): Bitmap {
+        val targetRatio = 3f / 4f
+        val srcRatio = src.width.toFloat() / src.height
+        return if (srcRatio > targetRatio) {
+            val newW = (src.height * targetRatio).roundToInt()
+            Bitmap.createBitmap(src, (src.width - newW) / 2, 0, newW, src.height)
+        } else {
+            val newH = (src.width / targetRatio).roundToInt()
+            Bitmap.createBitmap(src, 0, (src.height - newH) / 2, src.width, newH)
+        }
     }
 
     // Histogram-based grading, edited in place:
