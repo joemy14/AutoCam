@@ -5,6 +5,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Color
 import android.graphics.Matrix
 import android.net.Uri
 import android.os.Bundle
@@ -18,9 +19,11 @@ import android.view.Surface
 import android.view.View
 import android.widget.Button
 import android.widget.FrameLayout
+import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.ProgressBar
 import android.widget.SeekBar
+import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
@@ -58,24 +61,28 @@ class MainActivity : AppCompatActivity() {
     private lateinit var pipContainer: FrameLayout
     private lateinit var pipImage: ImageView
     private lateinit var gridOverlay: View
-    private lateinit var flashButton: Button
-    private lateinit var zoomButton: Button
-    private lateinit var dualButton: Button
-    private lateinit var gridButton: Button
-    private lateinit var flipButton: Button
+    private lateinit var flashButton: ImageButton
+    private lateinit var zoomButton: ImageButton
+    private lateinit var zoomLabel: TextView
+    private lateinit var dualButton: ImageButton
+    private lateinit var gridButton: ImageButton
+    private lateinit var flipButton: ImageButton
     private lateinit var shutterButton: Button
     private lateinit var thumbView: ImageView
     private lateinit var thumbSpinner: ProgressBar
     private lateinit var exposureSlider: SeekBar
 
     private lateinit var cameraProvider: ProcessCameraProvider
-    private var imageCapture: ImageCapture? = null   // back camera burst
-    private var frontCapture: ImageCapture? = null   // front shot, only in concurrent Dual mode
-    private var camera: Camera? = null
+
+    // lensFacing is the big camera in Dual mode, or the only camera in Single mode
     private var lensFacing = CameraSelector.LENS_FACING_BACK
     private var dualMode = true
-    private var concurrentSupported = false
-    private var backActive = true
+
+    private var imageCapture: ImageCapture? = null   // big camera, used for the burst
+    private var smallCapture: ImageCapture? = null   // small camera, only when both run at once
+    private var camera: Camera? = null               // big camera: zoom, exposure, focus
+    private var backCamera: Camera? = null          // back camera: torch (flash)
+
     private var pipCorner = 0
     private var pipW = 0
     private var pipH = 0
@@ -132,6 +139,7 @@ class MainActivity : AppCompatActivity() {
         gridOverlay = findViewById(R.id.gridOverlay)
         flashButton = findViewById(R.id.flashButton)
         zoomButton = findViewById(R.id.zoomButton)
+        zoomLabel = findViewById(R.id.zoomLabel)
         dualButton = findViewById(R.id.dualButton)
         gridButton = findViewById(R.id.gridButton)
         flipButton = findViewById(R.id.flipButton)
@@ -148,26 +156,31 @@ class MainActivity : AppCompatActivity() {
 
         shutterButton.setOnClickListener { onShutterPressed() }
 
+        // Flip swaps which camera is the big picture in Dual mode, and switches cameras in Single mode
         flipButton.setOnClickListener {
-            if (dualMode) return@setOnClickListener
+            if (isShooting) return@setOnClickListener
             lensFacing = if (lensFacing == CameraSelector.LENS_FACING_BACK) {
                 CameraSelector.LENS_FACING_FRONT
             } else {
                 CameraSelector.LENS_FACING_BACK
             }
             zoomRatio = 1f
+            Log.i(TAG, "Flip: big camera facing=$lensFacing")
             startCamera()
         }
 
         dualButton.setOnClickListener {
+            if (isShooting) return@setOnClickListener
             dualMode = !dualMode
             zoomRatio = 1f
+            updateModeUi()
+            Log.i(TAG, "Dual toggled: dualMode=$dualMode")
             startCamera()
         }
 
         flashButton.setOnClickListener {
             flashIndex = (flashIndex + 1) % flashLabels.size
-            updateFlashButton()
+            updateFlashIcon()
             applyFlash()
         }
 
@@ -178,7 +191,7 @@ class MainActivity : AppCompatActivity() {
         gridButton.setOnClickListener {
             val showing = gridOverlay.visibility == View.VISIBLE
             gridOverlay.visibility = if (showing) View.GONE else View.VISIBLE
-            gridButton.text = if (showing) "Grid Off" else "Grid On"
+            tint(gridButton, !showing)
         }
 
         thumbView.setOnClickListener { openLastShot() }
@@ -232,9 +245,10 @@ class MainActivity : AppCompatActivity() {
             true
         }
 
-        updateFlashButton()
+        updateFlashIcon()
         updateZoomLabel()
         updateModeUi()
+        tint(gridButton, false)
 
         if (allPermissionsGranted()) {
             startCamera()
@@ -248,6 +262,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).roundToInt()
+
+    // Yellow when a setting is active, white when it's off
+    private fun tint(view: ImageView, active: Boolean) {
+        view.setColorFilter(if (active) ACTIVE_COLOR else Color.WHITE)
+    }
 
     private fun sizePreviewBox() {
         val width = previewContainer.width
@@ -278,12 +297,41 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateModeUi() {
-        dualButton.text = if (dualMode) "Dual" else "Single"
-        flipButton.isEnabled = !dualMode
-        flipButton.alpha = if (dualMode) 0.4f else 1f
+        dualButton.setImageResource(if (dualMode) R.drawable.ic_dual else R.drawable.ic_single)
+        dualButton.contentDescription = if (dualMode) "Dual camera" else "Single camera"
+        tint(dualButton, dualMode)
     }
 
-    // Show the small window: live (concurrent) or as a still image (fallback)
+    private fun updateFlashIcon() {
+        flashButton.setImageResource(
+            when (flashIndex) {
+                1 -> R.drawable.ic_flash_on
+                2 -> R.drawable.ic_torch
+                else -> R.drawable.ic_flash_off
+            }
+        )
+        flashButton.contentDescription = flashLabels[flashIndex]
+        tint(flashButton, flashIndex != 0)
+    }
+
+    private fun updateZoomLabel() {
+        zoomLabel.text = if (zoomRatio % 1f == 0f) {
+            "${zoomRatio.toInt()}x"
+        } else {
+            String.format(Locale.US, "%.1fx", zoomRatio)
+        }
+        tint(zoomButton, zoomRatio > 1.01f)
+    }
+
+    private fun selectorFor(facing: Int): CameraSelector =
+        CameraSelector.Builder().requireLensFacing(facing).build()
+
+    private fun findCamera(cameras: List<Camera>, facing: Int): Camera? {
+        val selector = selectorFor(facing)
+        return cameras.firstOrNull { selector.filter(listOf(it.cameraInfo)).isNotEmpty() }
+    }
+
+    // Show the small window: live (both cameras running) or as a still image (fallback)
     private fun showPip(visible: Boolean, live: Boolean) {
         pipContainer.visibility = if (visible) View.VISIBLE else View.GONE
         frontPreviewView.visibility = if (visible && live) View.VISIBLE else View.GONE
@@ -295,25 +343,24 @@ class MainActivity : AppCompatActivity() {
 
         future.addListener({
             cameraProvider = future.get()
-            concurrentSupported = hasConcurrentBackFront(cameraProvider)
+            val concurrent = hasConcurrentBackFront(cameraProvider)
+            Log.i(TAG, "startCamera: dual=$dualMode concurrent=$concurrent big=$lensFacing")
 
             try {
-                if (dualMode && concurrentSupported) {
+                if (dualMode && concurrent) {
                     bindConcurrent()
-                } else if (dualMode) {
-                    bindSingle(CameraSelector.LENS_FACING_BACK)
+                    showToast("Dual: live")
                 } else {
                     bindSingle(lensFacing)
+                    if (dualMode) showToast("Dual: fallback (quick shot)")
                 }
             } catch (exc: Exception) {
-                Log.e(TAG, "Camera binding failed", exc)
-                // Some phones list concurrent cameras but still refuse them; fall back to single
-                if (dualMode) {
-                    try {
-                        bindSingle(CameraSelector.LENS_FACING_BACK)
-                    } catch (exc2: Exception) {
-                        Log.e(TAG, "Fallback binding failed", exc2)
-                    }
+                Log.e(TAG, "Binding failed, using single camera", exc)
+                try {
+                    bindSingle(lensFacing)
+                } catch (exc2: Exception) {
+                    Log.e(TAG, "Single camera binding failed", exc2)
+                    showToast("Camera could not start")
                 }
             }
             updateModeUi()
@@ -322,7 +369,9 @@ class MainActivity : AppCompatActivity() {
 
     // True if the phone can run a back and a front camera at the same time
     private fun hasConcurrentBackFront(provider: ProcessCameraProvider): Boolean {
-        return provider.availableConcurrentCameraInfos.any { group ->
+        val groups = provider.availableConcurrentCameraInfos
+        Log.i(TAG, "Concurrent camera groups reported: ${groups.size}")
+        return groups.any { group ->
             CameraSelector.DEFAULT_BACK_CAMERA.filter(group).isNotEmpty() &&
                 CameraSelector.DEFAULT_FRONT_CAMERA.filter(group).isNotEmpty()
         }
@@ -344,28 +393,32 @@ class MainActivity : AppCompatActivity() {
             .also { it.setAnalyzer(cameraExecutor) { frame -> detectFace(frame) } }
     }
 
-    // Back and front cameras at the same time: back is the big picture, front is the small window
+    // Both cameras at the same time. The big one (lensFacing) fills the screen, the other is the small window.
     private fun bindConcurrent() {
         cameraProvider.unbindAll()
 
+        val bigIsBack = lensFacing == CameraSelector.LENS_FACING_BACK
+        val backView = if (bigIsBack) previewView else frontPreviewView
+        val frontView = if (bigIsBack) frontPreviewView else previewView
+
         val backPreview = Preview.Builder().build()
-            .also { it.setSurfaceProvider(previewView.surfaceProvider) }
+            .also { it.setSurfaceProvider(backView.surfaceProvider) }
         val frontPreview = Preview.Builder().build()
-            .also { it.setSurfaceProvider(frontPreviewView.surfaceProvider) }
+            .also { it.setSurfaceProvider(frontView.surfaceProvider) }
 
         val backCap = buildImageCapture()
         val frontCap = buildImageCapture()
-        imageCapture = backCap
-        frontCapture = frontCap
 
+        // Face detection runs on the big camera
         val backGroup = UseCaseGroup.Builder()
             .addUseCase(backPreview)
             .addUseCase(backCap)
-            .addUseCase(buildAnalysis())
+            .apply { if (bigIsBack) addUseCase(buildAnalysis()) }
             .build()
         val frontGroup = UseCaseGroup.Builder()
             .addUseCase(frontPreview)
             .addUseCase(frontCap)
+            .apply { if (!bigIsBack) addUseCase(buildAnalysis()) }
             .build()
 
         val concurrent = cameraProvider.bindToLifecycle(
@@ -375,11 +428,11 @@ class MainActivity : AppCompatActivity() {
             )
         )
 
-        camera = concurrent.cameras.firstOrNull {
-            CameraSelector.DEFAULT_BACK_CAMERA.filter(listOf(it.cameraInfo)).isNotEmpty()
-        } ?: concurrent.cameras[0]
+        camera = findCamera(concurrent.cameras, lensFacing)
+        backCamera = findCamera(concurrent.cameras, CameraSelector.LENS_FACING_BACK)
+        imageCapture = if (bigIsBack) backCap else frontCap
+        smallCapture = if (bigIsBack) frontCap else backCap
 
-        backActive = true
         showPip(visible = true, live = true)
         afterBind()
     }
@@ -392,13 +445,12 @@ class MainActivity : AppCompatActivity() {
             .also { it.setSurfaceProvider(previewView.surfaceProvider) }
         val cap = buildImageCapture()
         imageCapture = cap
-        frontCapture = null
+        smallCapture = null
 
-        val selector = CameraSelector.Builder().requireLensFacing(facing).build()
-        camera = cameraProvider.bindToLifecycle(this, selector, preview, cap, buildAnalysis())
+        camera = cameraProvider.bindToLifecycle(this, selectorFor(facing), preview, cap, buildAnalysis())
+        backCamera = if (facing == CameraSelector.LENS_FACING_BACK) camera else null
 
-        backActive = facing == CameraSelector.LENS_FACING_BACK
-        // In Dual fallback the small window shows the last front shot as a still
+        // In Dual fallback the small window shows the last quick shot as a still image
         showPip(visible = dualMode, live = false)
         afterBind()
     }
@@ -408,16 +460,13 @@ class MainActivity : AppCompatActivity() {
         setupExposureSlider(boostIndex)
         setZoom(zoomRatio)
         applyFlash()
-        flashButton.isEnabled = backActive
+        flashButton.isEnabled = backCamera != null
+        updateModeUi()
     }
 
-    // Always On keeps the light on. On uses the light only during a shot.
+    // Always On keeps the back camera's light on. On uses the light only during a shot.
     private fun applyFlash() {
-        camera?.cameraControl?.enableTorch(backActive && flashIndex == 2)
-    }
-
-    private fun updateFlashButton() {
-        flashButton.text = flashLabels[flashIndex]
+        backCamera?.cameraControl?.enableTorch(flashIndex == 2)
     }
 
     private fun setZoom(ratio: Float) {
@@ -426,14 +475,6 @@ class MainActivity : AppCompatActivity() {
         zoomRatio = ratio.coerceIn(zoomState.minZoomRatio, zoomState.maxZoomRatio)
         cam.cameraControl.setZoomRatio(zoomRatio)
         updateZoomLabel()
-    }
-
-    private fun updateZoomLabel() {
-        zoomButton.text = if (zoomRatio % 1f == 0f) {
-            "${zoomRatio.toInt()}x"
-        } else {
-            String.format(Locale.US, "%.1fx", zoomRatio)
-        }
     }
 
     // Find the largest face in the live preview and remember where its center is
@@ -465,7 +506,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     // Brighten the image slightly. Returns the index used, or null if unsupported.
-    private fun applyExposureBoost(): Int? {
+       private fun applyExposureBoost(): Int? {
         val cam = camera ?: return null
         val state = cam.cameraInfo.exposureState
         if (!state.isExposureCompensationSupported) return null
@@ -502,14 +543,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun onShutterPressed() {
-        val capture = imageCapture ?: return
+        val big = imageCapture ?: return
         if (isShooting) return
         isShooting = true
-        shotIsFront = !dualMode && lensFacing == CameraSelector.LENS_FACING_FRONT
+        shotIsFront = lensFacing == CameraSelector.LENS_FACING_FRONT
 
         // Meter on the face first if one is visible, then give the camera a moment to settle
         val face = faceCenter
-        val faceDelay = if (face != null && backActive) {
+        val faceDelay = if (face != null) {
             meterAtView(face.first * previewView.width, face.second * previewView.height)
             METERING_SETTLE_MS
         } else {
@@ -517,25 +558,26 @@ class MainActivity : AppCompatActivity() {
         }
 
         // Flash On: light the scene for the burst only, and wait briefly for it to warm up
-        val pulse = backActive && flashIndex == 1
+        val pulse = backCamera != null && flashIndex == 1
         if (pulse) {
-            camera?.cameraControl?.enableTorch(true)
+            backCamera?.cameraControl?.enableTorch(true)
         }
         val delay = if (pulse) max(faceDelay, TORCH_WARMUP_MS) else faceDelay
 
         val shotDir = File(cacheDir, "shots/${System.currentTimeMillis()}").apply { mkdirs() }
 
         previewView.postDelayed({
+            val small = smallCapture
             when {
-                // Single mode: back or front burst only
-                !dualMode -> captureBurst(capture, shotDir) { files, rot ->
-                    finishShot(shotDir, files, rot, null, 0)
+                // Single mode: one camera, burst only
+                !dualMode -> captureBurst(big, shotDir) { files, rot ->
+                    finishShot(shotDir, files, rot, null, 0, false)
                 }
-                // Dual, concurrent: front shot and back burst at the same time
-                frontCapture != null -> captureConcurrent(capture, shotDir)
-                // Dual, fallback: back burst, then a quick front shot after rebinding
-                else -> captureBurst(capture, shotDir) { files, rot ->
-                    runOnUiThread { captureFrontAfterRebind(shotDir, files, rot) }
+                // Dual, both cameras running: small shot and big burst at the same time
+                small != null -> captureConcurrent(big, small, shotDir)
+                // Dual fallback: big burst, then a quick shot from the other camera
+                else -> captureBurst(big, shotDir) { files, rot ->
+                    runOnUiThread { captureSmallAfterRebind(shotDir, files, rot) }
                 }
             }
         }, delay)
@@ -591,91 +633,116 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    // Dual, concurrent: the front shot and the back burst run together.
+    // Dual, both cameras running: the small shot and the big burst run together.
     // The shot is finished when both are done.
-    private fun captureConcurrent(back: ImageCapture, shotDir: File) {
-        val front = frontCapture
+    private fun captureConcurrent(big: ImageCapture, small: ImageCapture, shotDir: File) {
+        val smallIsFront = lensFacing == CameraSelector.LENS_FACING_BACK
         val lock = Any()
-        var frontFile: File? = null
-        var frontRot = 0
-        var frontDone = front == null
-        var backResult: Pair<List<File>, Int>? = null
+        var smallFile: File? = null
+        var smallRot = 0
+        var smallDone = false
+        var bigResult: Pair<List<File>, Int>? = null
         var finished = false
 
         fun tryFinish() {
             synchronized(lock) {
-                val result = backResult ?: return
-                if (!frontDone || finished) return
+                val result = bigResult ?: return
+                if (!smallDone || finished) return
                 finished = true
-                finishShot(shotDir, result.first, result.second, frontFile, frontRot)
+                finishShot(shotDir, result.first, result.second, smallFile, smallRot, smallIsFront)
             }
         }
 
-        front?.takePicture(
+        small.takePicture(
             cameraExecutor,
             object : ImageCapture.OnImageCapturedCallback() {
                 override fun onCaptureSuccess(image: ImageProxy) {
                     val rot = image.imageInfo.rotationDegrees
                     val bytes = imageBytes(image)
                     image.close()
-                    val file = File(shotDir, "front.jpg").also { it.writeBytes(bytes) }
+                    val file = File(shotDir, "small.jpg").also { it.writeBytes(bytes) }
                     synchronized(lock) {
-                        frontFile = file
-                        frontRot = rot
-                        frontDone = true
+                        smallFile = file
+                        smallRot = rot
+                        smallDone = true
                     }
                     tryFinish()
                 }
 
                 override fun onError(exc: ImageCaptureException) {
-                    Log.e(TAG, "Front capture failed", exc)
-                    synchronized(lock) { frontDone = true }
+                    Log.e(TAG, "Small window capture failed", exc)
+                    synchronized(lock) { smallDone = true }
                     tryFinish()
                 }
             }
         )
 
-        captureBurst(back, shotDir) { files, rot ->
-            synchronized(lock) { backResult = Pair(files, rot) }
+        captureBurst(big, shotDir) { files, rot ->
+            synchronized(lock) { bigResult = Pair(files, rot) }
             tryFinish()
         }
     }
 
-    // Dual, fallback: switch to the front camera for one quick shot, then back to the back camera
-    private fun captureFrontAfterRebind(shotDir: File, backFiles: List<File>, backRot: Int) {
-        cameraProvider.unbindAll()
-        val frontCap = buildImageCapture()
-        cameraProvider.bindToLifecycle(this, CameraSelector.DEFAULT_FRONT_CAMERA, frontCap)
+    // Dual fallback: switch to the other camera for one quick shot, then switch back to the big one
+    private fun captureSmallAfterRebind(shotDir: File, bigFiles: List<File>, bigRot: Int) {
+        val smallFacing = if (lensFacing == CameraSelector.LENS_FACING_BACK) {
+            CameraSelector.LENS_FACING_FRONT
+        } else {
+            CameraSelector.LENS_FACING_BACK
+        }
+        val smallIsFront = smallFacing == CameraSelector.LENS_FACING_FRONT
 
-        frontCap.takePicture(
+        cameraProvider.unbindAll()
+        val cap = buildImageCapture()
+        try {
+            cameraProvider.bindToLifecycle(this, selectorFor(smallFacing), cap)
+        } catch (exc: Exception) {
+            Log.e(TAG, "Quick shot camera bind failed", exc)
+            restoreBig()
+            finishShot(shotDir, bigFiles, bigRot, null, 0, smallIsFront)
+            return
+        }
+
+        cap.takePicture(
             cameraExecutor,
             object : ImageCapture.OnImageCapturedCallback() {
                 override fun onCaptureSuccess(image: ImageProxy) {
                     val rot = image.imageInfo.rotationDegrees
                     val bytes = imageBytes(image)
                     image.close()
-                    val file = File(shotDir, "front.jpg").also { it.writeBytes(bytes) }
-                    setPipThumb(file, rot)
-                    runOnUiThread { bindSingle(CameraSelector.LENS_FACING_BACK) }
-                    finishShot(shotDir, backFiles, backRot, file, rot)
+                    val file = File(shotDir, "small.jpg").also { it.writeBytes(bytes) }
+                    setPipThumb(file, rot, smallIsFront)
+                    restoreBig()
+                    finishShot(shotDir, bigFiles, bigRot, file, rot, smallIsFront)
                 }
 
                 override fun onError(exc: ImageCaptureException) {
-                    Log.e(TAG, "Front fallback capture failed", exc)
-                    runOnUiThread { bindSingle(CameraSelector.LENS_FACING_BACK) }
-                    finishShot(shotDir, backFiles, backRot, null, 0)
+                    Log.e(TAG, "Quick shot capture failed", exc)
+                    restoreBig()
+                    finishShot(shotDir, bigFiles, bigRot, null, 0, smallIsFront)
                 }
             }
         )
     }
 
-    // Show the last front shot in the small window (fallback mode)
-    private fun setPipThumb(file: File, rotation: Int) {
+    // Switch the preview back to the big camera (must run on the main thread)
+    private fun restoreBig() {
+        mainHandler.post {
+            try {
+                bindSingle(lensFacing)
+            } catch (exc: Exception) {
+                Log.e(TAG, "Restoring the big camera failed", exc)
+            }
+        }
+    }
+
+    // Show the last quick shot in the small window (fallback mode)
+    private fun setPipThumb(file: File, rotation: Int, mirror: Boolean) {
         val options = BitmapFactory.Options().apply { inSampleSize = 8 }
         val raw = BitmapFactory.decodeFile(file.absolutePath, options) ?: return
         val matrix = Matrix().apply {
             postRotate(rotation.toFloat())
-            postScale(-1f, 1f)
+            if (mirror) postScale(-1f, 1f)
         }
         val thumb = Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, matrix, true)
         mainHandler.post { pipImage.setImageBitmap(thumb) }
@@ -684,16 +751,17 @@ class MainActivity : AppCompatActivity() {
     // Hand the frames to the background and free the shutter right away
     private fun finishShot(
         shotDir: File,
-        backFiles: List<File>,
-        backRot: Int,
-        frontFile: File?,
-        frontRot: Int
+        bigFiles: List<File>,
+        bigRot: Int,
+        smallFile: File?,
+        smallRot: Int,
+        smallIsFront: Boolean
     ) {
         if (flashIndex == 1) {
-            camera?.cameraControl?.enableTorch(false)
+            backCamera?.cameraControl?.enableTorch(false)
         }
 
-        if (backFiles.isEmpty()) {
+        if (bigFiles.isEmpty()) {
             showToast("Capture failed")
             shotDir.deleteRecursively()
             isShooting = false
@@ -704,13 +772,14 @@ class MainActivity : AppCompatActivity() {
         updateSpinner()
         isShooting = false
 
-        val mirrorBack = shotIsFront
+        val mirrorBig = shotIsFront
         val corner = pipCorner
 
         processExecutor.execute {
             try {
                 val result = ImageProcessor.processShot(
-                    this, backFiles, backRot, mirrorBack, frontFile, frontRot, corner
+                    this, bigFiles, bigRot, mirrorBig,
+                    smallFile, smallRot, smallIsFront, corner
                 )
                 mainHandler.post {
                     lastSavedUri = result.uri
@@ -761,10 +830,11 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         private const val TAG = "AutoCam"
-        private const val EXPOSURE_BOOST_EV = 0.7f
-        private const val BURST_COUNT = 5
+        private const val EXPOSURE_BOOST_EV = 0.3f
+        private const val BURST_COUNT = 3
         private const val METERING_SETTLE_MS = 400L
         private const val TORCH_WARMUP_MS = 300L
+        private const val ACTIVE_COLOR = 0xFFFFD54F.toInt()
 
         // Gravity for each corner: 0 = TL, 1 = TR, 2 = BL, 3 = BR
         private val CORNER_GRAVITY = intArrayOf(
