@@ -27,28 +27,27 @@ object ImageProcessor {
 
     private const val JPEG_QUALITY = 95
 
-    // How strongly the non-sharpest frames are blended in (0 to 255)
-    private const val OTHER_FRAME_ALPHA = 64
-
-    // Size of the front-camera window, as a fraction of the photo width
+    // Size of the small window, as a fraction of the photo width
     private const val PIP_WIDTH_FRACTION = 0.3f
 
-    // Runs in the background: merge the burst, grade, add the front window, save
+    // Runs in the background: pick the sharpest big-camera frame, grade it,
+    // add the small window (graded too), save.
     fun processShot(
         context: Context,
-        backFrames: List<File>,
-        backRotation: Int,
-        backMirror: Boolean,
-        frontFile: File?,
-        frontRotation: Int,
+        bigFrames: List<File>,
+        bigRotation: Int,
+        bigMirror: Boolean,
+        smallFile: File?,
+        smallRotation: Int,
+        smallIsFront: Boolean,
         pipCorner: Int
     ): ShotResult {
-        val bestIndex = pickSharpest(backFrames, backRotation)
-        val image = lightMerge(backFrames, bestIndex, backRotation, backMirror)
+        val bestIndex = pickSharpest(bigFrames, bigRotation)
+        val image = decodeOriented(bigFrames[bestIndex], bigRotation, bigMirror)
         grade(image)
 
-        if (frontFile != null) {
-            addPip(image, frontFile, frontRotation, pipCorner)
+        if (smallFile != null) {
+            addPip(image, smallFile, smallRotation, smallIsFront, pipCorner)
         }
 
         val encoded = encode(image)
@@ -109,31 +108,13 @@ object ImageProcessor {
         return sumSq / count - mean * mean
     }
 
-    // Start from the sharpest frame, then blend the others in lightly
-    private fun lightMerge(files: List<File>, bestIndex: Int, rotation: Int, mirror: Boolean): Bitmap {
-        val base = decodeOriented(files[bestIndex], rotation, mirror)
-        val acc = Bitmap.createBitmap(base.width, base.height, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(acc)
-        canvas.drawBitmap(base, 0f, 0f, null)
-        base.recycle()
-
-        val paint = Paint().apply { alpha = OTHER_FRAME_ALPHA }
-        for ((i, file) in files.withIndex()) {
-            if (i == bestIndex) continue
-            val frame = decodeOriented(file, rotation, mirror)
-            canvas.drawBitmap(frame, 0f, 0f, paint)
-            frame.recycle()
-        }
-        return acc
-    }
-
     private fun decodeOriented(file: File, rotation: Int, mirror: Boolean): Bitmap {
         val bitmap = BitmapFactory.decodeFile(file.absolutePath)
             ?: throw IllegalStateException("Could not read frame")
         return orient(bitmap, rotation, mirror)
     }
 
-    // Rotate to upright and, for the front camera, mirror to match the preview
+    // Rotate to upright, and mirror when needed to match the preview
     private fun orient(source: Bitmap, rotation: Int, mirror: Boolean): Bitmap {
         if (rotation == 0 && !mirror) return source
 
@@ -146,13 +127,16 @@ object ImageProcessor {
         return out
     }
 
-    // Draws the front camera as a rounded window with a white border.
+    // Draws the small camera as a rounded window with a black border.
     // Corner: 0 = top-left, 1 = top-right, 2 = bottom-left, 3 = bottom-right
-    private fun addPip(base: Bitmap, frontFile: File, rotation: Int, corner: Int) {
+    private fun addPip(base: Bitmap, smallFile: File, rotation: Int, mirror: Boolean, corner: Int) {
         val options = BitmapFactory.Options().apply { inSampleSize = 2 }
-        val raw = BitmapFactory.decodeFile(frontFile.absolutePath, options) ?: return
-        val front = orient(raw, rotation, mirror = true)
-        val cropped = centerCropPortrait(front)
+        val raw = BitmapFactory.decodeFile(smallFile.absolutePath, options) ?: return
+        val small = orient(raw, rotation, mirror)
+        val cropped = centerCropPortrait(small)
+
+        // The small window gets the same grading as the main photo
+        grade(cropped)
 
         val pipW = base.width * PIP_WIDTH_FRACTION
         val pipH = pipW * 4f / 3f
@@ -166,7 +150,7 @@ object ImageProcessor {
         val outer = RectF(rect).apply { inset(-border, -border) }
 
         val canvas = Canvas(base)
-        val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
+        val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.BLACK }
         canvas.drawRoundRect(outer, radius + border, radius + border, borderPaint)
 
         val clip = Path().apply { addRoundRect(rect, radius, radius, Path.Direction.CW) }
@@ -174,6 +158,7 @@ object ImageProcessor {
         canvas.clipPath(clip)
         canvas.drawBitmap(cropped, null, rect, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
         canvas.restore()
+        cropped.recycle()
     }
 
     // Crop to the same 3:4 portrait ratio as the main photo
@@ -194,7 +179,7 @@ object ImageProcessor {
     // 2. Neutralize color tint (gray-world, limited to about 8%)
     // 3. Stretch the levels so blacks go deep and the range is used fully
     // 4. Soft highlight shoulder so bright areas keep detail
-    // 5. Gentle midtone contrast and a slight saturation boost
+    // 5. Midtone contrast and a saturation boost for richer colors
     private fun grade(bitmap: Bitmap) {
         val w = bitmap.width
         val h = bitmap.height
@@ -249,7 +234,7 @@ object ImageProcessor {
         val lutG = buildLut(gainG, lo, hi)
         val lutB = buildLut(gainB, lo, hi)
 
-        val saturation = 1.05f
+        val saturation = 1.10f
         val chunkRows = 256
         val row = IntArray(w * chunkRows)
         var y = 0
@@ -291,7 +276,7 @@ object ImageProcessor {
         }
 
         val s = v * v * (3f - 2f * v)
-        return v * 0.6f + s * 0.4f
+        return v * 0.4f + s * 0.6f
     }
 
     private data class Encoded(val bytes: ByteArray, val mime: String, val extension: String)
