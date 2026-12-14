@@ -5,58 +5,75 @@
     android:background="#000000"
     android:orientation="vertical">
 
-    <!-- Top bar: flash, zoom, and on the right: dual toggle and grid -->
+    <!-- Top bar: flash | zoom | dual and grid -->
     <FrameLayout
         android:layout_width="match_parent"
-        android:layout_height="72dp"
-        android:paddingTop="16dp">
+        android:layout_height="56dp">
 
-        <Button
+        <ImageButton
             android:id="@+id/flashButton"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
+            android:layout_width="48dp"
+            android:layout_height="48dp"
             android:layout_gravity="start|center_vertical"
-            android:layout_marginStart="12dp"
+            android:layout_marginStart="8dp"
             android:background="@null"
-            android:text="Flash Off"
-            android:textAllCaps="false"
-            android:textColor="#FFFFFF" />
+            android:contentDescription="Flash"
+            android:padding="12dp"
+            android:scaleType="fitCenter"
+            android:src="@drawable/ic_flash_off" />
 
-        <Button
-            android:id="@+id/zoomButton"
+        <LinearLayout
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_gravity="center"
-            android:background="@null"
-            android:text="1x"
-            android:textAllCaps="false"
-            android:textColor="#FFD54F" />
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <ImageButton
+                android:id="@+id/zoomButton"
+                android:layout_width="48dp"
+                android:layout_height="48dp"
+                android:background="@null"
+                android:contentDescription="Zoom"
+                android:padding="12dp"
+                android:scaleType="fitCenter"
+                android:src="@drawable/ic_zoom" />
+
+            <TextView
+                android:id="@+id/zoomLabel"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="1x"
+                android:textColor="#FFFFFF"
+                android:textSize="14sp" />
+        </LinearLayout>
 
         <LinearLayout
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_gravity="end|center_vertical"
-            android:layout_marginEnd="12dp"
+            android:layout_marginEnd="8dp"
             android:orientation="horizontal">
 
-            <Button
+            <ImageButton
                 android:id="@+id/dualButton"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginEnd="8dp"
+                android:layout_width="48dp"
+                android:layout_height="48dp"
                 android:background="@null"
-                android:text="Dual"
-                android:textAllCaps="false"
-                android:textColor="#FFFFFF" />
+                android:contentDescription="Dual camera"
+                android:padding="12dp"
+                android:scaleType="fitCenter"
+                android:src="@drawable/ic_dual" />
 
-            <Button
+            <ImageButton
                 android:id="@+id/gridButton"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
+                android:layout_width="48dp"
+                android:layout_height="48dp"
                 android:background="@null"
-                android:text="Grid Off"
-                android:textAllCaps="false"
-                android:textColor="#FFFFFF" />
+                android:contentDescription="Grid"
+                android:padding="12dp"
+                android:scaleType="fitCenter"
+                android:src="@drawable/ic_grid" />
         </LinearLayout>
     </FrameLayout>
 
@@ -74,7 +91,7 @@
             android:layout_height="wrap_content"
             android:layout_gravity="center_vertical">
 
-            <!-- Back camera (big picture) -->
+            <!-- Big camera -->
             <androidx.camera.view.PreviewView
                 android:id="@+id/previewView"
                 android:layout_width="match_parent"
@@ -86,7 +103,7 @@
                 android:layout_height="match_parent"
                 android:visibility="gone" />
 
-            <!-- Small window: front camera (live in Dual mode, still image in fallback) -->
+            <!-- Small window: live in Dual (both cameras), still image in fallback -->
             <FrameLayout
                 android:id="@+id/pipContainer"
                 android:layout_width="wrap_content"
@@ -157,16 +174,17 @@
             android:background="@drawable/shutter_background"
             android:text="" />
 
-        <Button
+        <ImageButton
             android:id="@+id/flipButton"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
+            android:layout_width="56dp"
+            android:layout_height="56dp"
             android:layout_gravity="end|center_vertical"
             android:layout_marginEnd="24dp"
             android:background="@null"
-            android:text="Flip"
-            android:textAllCaps="false"
-            android:textColor="#FFFFFF" />
+            android:contentDescription="Flip camera"
+            android:padding="12dp"
+            android:scaleType="fitCenter"
+            android:src="@drawable/ic_flip" />
     </FrameLayout>
 
 </LinearLayout>
